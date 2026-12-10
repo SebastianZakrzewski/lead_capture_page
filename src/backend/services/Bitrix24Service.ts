@@ -62,7 +62,6 @@ export class Bitrix24Service {
   static async testConnection(): Promise<boolean> {
     try {
       console.log('🔍 Testowanie połączenia z Bitrix24...');
-      console.log('🌐 URL:', this.BITRIX24_URL);
 
       const response = await fetch(`${this.BITRIX24_URL}crm.deal.list`, {
         method: 'POST',

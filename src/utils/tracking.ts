@@ -1,4 +1,14 @@
 import { v4 as uuidv4 } from 'uuid';
+import {
+  createEventId,
+  mergeFirstTouchUtm,
+  parseUtmSearch,
+  ParsedUtm,
+  resolveFbc,
+} from '@/utils/metaTracking';
+
+const FIRST_TOUCH_KEY = 'ep_first_touch';
+const FIRST_TOUCH_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 export interface TrackingData {
   sessionId: string;
@@ -7,9 +17,22 @@ export interface TrackingData {
   utmCampaign?: string;
   utmTerm?: string;
   utmContent?: string;
+  utmId?: string;
+  campaignId?: string;
+  adsetId?: string;
+  adId?: string;
   referrer?: string;
   gclid?: string;
   fbclid?: string;
+  fbc?: string;
+  fbp?: string;
+  eventId?: string;
+  landingUrl?: string;
+  clientIp?: string;
+  formDomain?: string;
+  carBrand?: string;
+  carModel?: string;
+  carYear?: number;
   firstVisit: Date;
   currentUrl: string;
   userAgent: string;
@@ -29,16 +52,14 @@ export interface LeadSubmissionData extends TrackingData {
   materialColor?: string;
   includeHooks?: boolean;
   message?: string;
-  
-  // Dane feedbackowe
+
   feedbackEaseOfChoice?: number;
   feedbackFormClarity?: number;
   feedbackLoadingSpeed?: number;
   feedbackOverallExperience?: number;
   feedbackWouldRecommend?: number;
   feedbackAdditionalComments?: string;
-  
-  // Dodatkowe pola dla częściowego/pełnego zapisu
+
   status?: string;
   step?: number;
   leadId?: string;
@@ -46,109 +67,35 @@ export interface LeadSubmissionData extends TrackingData {
   isUpdate?: boolean;
 }
 
-// Pobierz UTM-y z URL
-function getUtmParams(): Partial<TrackingData> {
-  if (typeof window === 'undefined') return {};
-  
-  const urlParams = new URLSearchParams(window.location.search);
-  
-  return {
-    utmSource: urlParams.get('utm_source') || undefined,
-    utmMedium: urlParams.get('utm_medium') || undefined,
-    utmCampaign: urlParams.get('utm_campaign') || undefined,
-    utmTerm: urlParams.get('utm_term') || undefined,
-    utmContent: urlParams.get('utm_content') || undefined,
-    gclid: urlParams.get('gclid') || undefined,
-    fbclid: urlParams.get('fbclid') || undefined,
-  };
+interface FirstTouchRecord extends ParsedUtm {
+  savedAt: number;
+  landingUrl?: string;
+  referrer?: string;
+  firstVisit?: string;
 }
 
-// Pobierz referrer
-function getReferrer(): string | undefined {
-  if (typeof window === 'undefined') return undefined;
-  return document.referrer || undefined;
-}
-
-// Pobierz user agent
-function getUserAgent(): string {
-  if (typeof window === 'undefined') return '';
-  return navigator.userAgent;
-}
-
-// Pobierz aktualny URL
-function getCurrentUrl(): string {
-  if (typeof window === 'undefined') return '';
-  return window.location.href;
-}
-
-// Pobierz lub utwórz session ID
-export function getOrCreateSessionId(): string {
-  if (typeof window === 'undefined') return '';
-  
-  let sessionId = localStorage.getItem('session_id');
-  
-  if (!sessionId) {
-    sessionId = uuidv4();
-    localStorage.setItem('session_id', sessionId);
+function readBrowserCookie(name: string): string | undefined {
+  if (typeof document === 'undefined' || !document.cookie) return undefined;
+  const parts = document.cookie.split(';');
+  for (const part of parts) {
+    const separator = part.indexOf('=');
+    if (separator === -1) continue;
+    const key = part.slice(0, separator).trim();
+    if (key !== name) continue;
+    const raw = part.slice(separator + 1).trim();
+    if (!raw) return undefined;
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
   }
-  
-  return sessionId;
+  return undefined;
 }
 
-// Pobierz lub utwórz dane śledzenia
-export function getOrCreateTrackingData(): TrackingData {
-  if (typeof window === 'undefined') {
-    return {
-      sessionId: '',
-      firstVisit: new Date(),
-      currentUrl: '',
-      userAgent: '',
-    };
-  }
-  
-  const sessionId = getOrCreateSessionId();
-  let firstVisit = localStorage.getItem('first_visit');
-  
-  if (!firstVisit) {
-    firstVisit = new Date().toISOString();
-    localStorage.setItem('first_visit', firstVisit);
-  }
-  
-  const utmParams = getUtmParams();
-  
-  return {
-    sessionId,
-    firstVisit: new Date(firstVisit),
-    currentUrl: getCurrentUrl(),
-    userAgent: getUserAgent(),
-    referrer: getReferrer(),
-    ...utmParams,
-  };
-}
-
-// Zapisz UTM-y do localStorage (tylko przy pierwszym wejściu)
-export function saveUtmParams(): void {
-  if (typeof window === 'undefined') return;
-  
-  const utmParams = getUtmParams();
-  const hasUtmParams = Object.values(utmParams).some(param => param);
-  
-  if (hasUtmParams && !localStorage.getItem('utm_saved')) {
-    localStorage.setItem('utm_source', utmParams.utmSource || '');
-    localStorage.setItem('utm_medium', utmParams.utmMedium || '');
-    localStorage.setItem('utm_campaign', utmParams.utmCampaign || '');
-    localStorage.setItem('utm_term', utmParams.utmTerm || '');
-    localStorage.setItem('utm_content', utmParams.utmContent || '');
-    localStorage.setItem('gclid', utmParams.gclid || '');
-    localStorage.setItem('fbclid', utmParams.fbclid || '');
-    localStorage.setItem('utm_saved', 'true');
-  }
-}
-
-// Pobierz zapisane UTM-y
-export function getSavedUtmParams(): Partial<TrackingData> {
-  if (typeof window === 'undefined') return {};
-  
+function readLegacyUtm(): Partial<ParsedUtm> {
+  if (typeof localStorage === 'undefined') return {};
+  if (!localStorage.getItem('utm_saved')) return {};
   return {
     utmSource: localStorage.getItem('utm_source') || undefined,
     utmMedium: localStorage.getItem('utm_medium') || undefined,
@@ -160,7 +107,135 @@ export function getSavedUtmParams(): Partial<TrackingData> {
   };
 }
 
-// Przygotuj dane do wysłania z formularzem
+function readFirstTouch(): FirstTouchRecord | null {
+  if (typeof localStorage === 'undefined') return null;
+  const raw = localStorage.getItem(FIRST_TOUCH_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as FirstTouchRecord;
+    if (!parsed?.savedAt || Date.now() - parsed.savedAt > FIRST_TOUCH_TTL_MS) {
+      localStorage.removeItem(FIRST_TOUCH_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    localStorage.removeItem(FIRST_TOUCH_KEY);
+    return null;
+  }
+}
+
+function writeLegacy(params: ParsedUtm): void {
+  if (typeof localStorage === 'undefined') return;
+  const entries: [string, string | undefined][] = [
+    ['utm_source', params.utmSource],
+    ['utm_medium', params.utmMedium],
+    ['utm_campaign', params.utmCampaign],
+    ['utm_term', params.utmTerm],
+    ['utm_content', params.utmContent],
+    ['gclid', params.gclid],
+    ['fbclid', params.fbclid],
+  ];
+  const hasValue = entries.some(([, value]) => Boolean(value));
+  if (!hasValue) return;
+  for (const [key, value] of entries) {
+    if (value) localStorage.setItem(key, value);
+  }
+  localStorage.setItem('utm_saved', 'true');
+}
+
+/** Remember the first landing (UTM, fbclid, URL, referrer) for 90 days. */
+export function captureFirstTouch(): void {
+  if (typeof window === 'undefined') return;
+  if (readFirstTouch()) return;
+
+  const current = parseUtmSearch(window.location.search);
+  const merged = mergeFirstTouchUtm(current, readLegacyUtm());
+  const record: FirstTouchRecord = {
+    savedAt: Date.now(),
+    ...merged,
+    landingUrl: window.location.href,
+    referrer: document.referrer || undefined,
+    firstVisit: localStorage.getItem('first_visit') || new Date().toISOString(),
+  };
+  localStorage.setItem(FIRST_TOUCH_KEY, JSON.stringify(record));
+  writeLegacy(merged);
+}
+
+export function getOrCreateSessionId(): string {
+  if (typeof window === 'undefined') return '';
+
+  let sessionId = localStorage.getItem('session_id');
+  if (!sessionId) {
+    sessionId = uuidv4();
+    localStorage.setItem('session_id', sessionId);
+  }
+  return sessionId;
+}
+
+export function getOrCreateTrackingData(): TrackingData {
+  if (typeof window === 'undefined') {
+    return {
+      sessionId: '',
+      firstVisit: new Date(),
+      currentUrl: '',
+      userAgent: '',
+      eventId: createEventId(),
+    };
+  }
+
+  captureFirstTouch();
+  const sessionId = getOrCreateSessionId();
+  let firstVisit = localStorage.getItem('first_visit');
+  if (!firstVisit) {
+    firstVisit = new Date().toISOString();
+    localStorage.setItem('first_visit', firstVisit);
+  }
+
+  const saved = readFirstTouch();
+  const merged = mergeFirstTouchUtm(parseUtmSearch(window.location.search), saved);
+  const storedFirstVisit = saved?.firstVisit || firstVisit;
+
+  return {
+    sessionId,
+    firstVisit: new Date(storedFirstVisit),
+    currentUrl: window.location.href,
+    landingUrl: saved?.landingUrl || window.location.href,
+    userAgent: navigator.userAgent,
+    referrer: saved?.referrer || document.referrer || undefined,
+    fbp: readBrowserCookie('_fbp'),
+    fbc: resolveFbc({
+      cookieFbc: readBrowserCookie('_fbc'),
+      fbclid: merged.fbclid,
+    }),
+    eventId: createEventId(),
+    ...merged,
+  };
+}
+
+export function saveUtmParams(): void {
+  captureFirstTouch();
+}
+
+export function getSavedUtmParams(): Partial<TrackingData> {
+  if (typeof window === 'undefined') return {};
+  const saved = readFirstTouch();
+  if (saved) {
+    return {
+      utmSource: saved.utmSource,
+      utmMedium: saved.utmMedium,
+      utmCampaign: saved.utmCampaign,
+      utmTerm: saved.utmTerm,
+      utmContent: saved.utmContent,
+      utmId: saved.utmId,
+      gclid: saved.gclid,
+      fbclid: saved.fbclid,
+      landingUrl: saved.landingUrl,
+      referrer: saved.referrer,
+    };
+  }
+  return readLegacyUtm();
+}
+
 export function prepareLeadSubmissionData(formData: {
   firstName: string;
   lastName?: string;
@@ -175,16 +250,12 @@ export function prepareLeadSubmissionData(formData: {
   materialColor?: string;
   includeHooks?: boolean;
   message?: string;
-  
-  // Dane feedbackowe
   feedbackEaseOfChoice?: number;
   feedbackFormClarity?: number;
   feedbackLoadingSpeed?: number;
   feedbackOverallExperience?: number;
   feedbackWouldRecommend?: number;
   feedbackAdditionalComments?: string;
-  
-  // Dodatkowe pola dla częściowego/pełnego zapisu
   status?: string;
   step?: number;
   leadId?: string;
@@ -192,34 +263,19 @@ export function prepareLeadSubmissionData(formData: {
   isUpdate?: boolean;
 }): LeadSubmissionData {
   const trackingData = getOrCreateTrackingData();
-  const savedUtmParams = getSavedUtmParams();
-  
-  const result = {
+  return {
     ...formData,
     ...trackingData,
-    ...savedUtmParams, // UTM-y z pierwszego wejścia
-    // Zachowaj dodatkowe pola z formData
     status: formData.status,
     step: formData.step,
     leadId: formData.leadId,
     timestamp: formData.timestamp,
     isUpdate: formData.isUpdate,
   };
-  
-  console.log('🔍 prepareLeadSubmissionData - dane wejściowe:', formData);
-  console.log('🎨 Kolory w danych:', {
-    materialColor: formData.materialColor,
-    borderColor: formData.borderColor
-  });
-  console.log('📦 Wynik prepareLeadSubmissionData:', result);
-  
-  return result;
 }
 
-// Wyczyść dane śledzenia (opcjonalne)
 export function clearTrackingData(): void {
   if (typeof window === 'undefined') return;
-  
   localStorage.removeItem('session_id');
   localStorage.removeItem('first_visit');
   localStorage.removeItem('utm_source');
@@ -230,4 +286,5 @@ export function clearTrackingData(): void {
   localStorage.removeItem('gclid');
   localStorage.removeItem('fbclid');
   localStorage.removeItem('utm_saved');
+  localStorage.removeItem(FIRST_TOUCH_KEY);
 }

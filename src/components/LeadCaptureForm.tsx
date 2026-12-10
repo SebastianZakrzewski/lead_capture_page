@@ -2,7 +2,6 @@
 
 import React, { useState, useCallback, useEffect } from 'react';
 import { LeadFormData } from '@/types/lead';
-import { LeadService } from '@/backend/services/LeadService';
 import { prepareLeadSubmissionData } from '@/utils/tracking';
 
 import { BORDER_COLOR_OPTIONS, MATERIAL_COLOR_OPTIONS } from '@/types/lead';
@@ -676,47 +675,47 @@ export default function LeadCaptureForm({ formData, onFormDataChange, onFormSubm
       };
 
       const leadPayload = prepareLeadSubmissionData(fullData);
-      console.log('🔍 Próba utworzenia/aktualizacji leada:', leadPayload);   
-      
-      // Wyślij dane przez Beacon API
-      const beaconData = JSON.stringify(leadPayload);
-      console.log('📤 Wysyłam dane przez Beacon API:', beaconData);
-      const beaconSent = navigator.sendBeacon('/api/leads', beaconData);
-      
-      if (beaconSent) {
-        console.log('✅ Pełny lead wysłany przez Beacon API');
-        
-        // Jedno ID na udane wysłanie: lokalny leadId i Meta eventID dla obu zdarzeń konwersji.
-        const tempLeadId = `complete_${Date.now()}`;
-        console.log('🔧 Ustawiam nowe leadId na:', tempLeadId);
-        setLeadId(tempLeadId);
-        
-        trackLeadSubmissionWithData(
-          leadPayload as unknown as Record<string, unknown>,
-          tempLeadId
-        );
-        
-        console.log('🎉 Ustawiam isSubmitted na true');
-        setIsSubmitted(true);
-        console.log('🔍 Stan po setIsSubmitted:', { isSubmitted: true, currentStep });
-        if (onFormSubmission) {
-          onFormSubmission(true);
-        }
 
-        // Pokaż komunikat, a następnie przekieruj na stronę główną
-        setTimeout(() => {
-          window.location.assign('https://www.evapremium.pl');
-        }, 1000);
-      } else {
-        throw new Error('Beacon API failed to send data');
+      // Pixel idzie dopiero po potwierdzonym zapisie — sendBeacon nie zwraca odpowiedzi serwera.
+      const response = await fetch('/api/leads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(leadPayload),
+        keepalive: true,
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.success) {
+        throw new Error('Lead save was not confirmed');
       }
+
+      const eventId =
+        typeof result.eventId === 'string' && result.eventId
+          ? result.eventId
+          : leadPayload.eventId;
+      if (typeof result.leadId === 'string' && result.leadId) {
+        setLeadId(result.leadId);
+      }
+
+      trackLeadSubmissionWithData(
+        leadPayload as unknown as Record<string, unknown>,
+        eventId
+      );
+
+      setIsSubmitted(true);
+      if (onFormSubmission) {
+        onFormSubmission(true);
+      }
+
+      setTimeout(() => {
+        window.location.assign('https://www.evapremium.pl');
+      }, 1000);
     } catch (error) {
       console.error('❌ Błąd wysyłania formularza:', error);
       setErrors({ message: 'Wystąpił błąd podczas wysyłania formularza. Spróbuj ponownie.' });
     } finally {
       setIsSubmitting(false);
     }
-  }, [formData, validateCurrentStep, onFormSubmission, leadId, currentStep]);
+  }, [formData, validateCurrentStep, onFormSubmission, isSubmitting, isSubmitted, errors, currentStep]);
 
   // Usunięto ankietę feedbackową i powiązaną logikę
 
