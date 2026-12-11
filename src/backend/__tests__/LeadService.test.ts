@@ -1,5 +1,10 @@
 import { LeadService } from '../services/LeadService';
 
+jest.mock('../prodDatabase', () => ({
+  isProdLeadsEnabled: jest.fn(() => false),
+  getProdSupabaseAdmin: jest.fn(),
+}));
+
 // Mock Supabase
 jest.mock('../database', () => ({
   supabase: {
