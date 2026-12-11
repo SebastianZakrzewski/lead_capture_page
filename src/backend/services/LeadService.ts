@@ -4,6 +4,14 @@ import { v4 as uuidv4 } from 'uuid';
 import { Bitrix24Service, Bitrix24ContactData, Bitrix24DealData } from './Bitrix24Service';
 import { mapToBitrix24Contact, mapToBitrix24Deal } from '@/utils/bitrixFieldMapper';
 import { toLeadColumns } from '../leadRecord';
+import { getProdSupabaseAdmin, isProdLeadsEnabled } from '../prodDatabase';
+import {
+  normalizeProdLeadRow,
+  toProdBitrixStatusColumns,
+  toProdCapiStatusColumns,
+  toProdLeadRow,
+  toProdLeadUpdateRow,
+} from '../prodLeadRecord';
 import { sendCompleteRegistration } from './metaCapi';
 
 // Funkcje do zarządzania leadami
@@ -12,6 +20,21 @@ export class LeadService {
   static async createLead(leadData: LeadSubmissionData) {
     try {
       console.log('🔍 LeadService.createLead - dane wejściowe:', leadData);
+      if (isProdLeadsEnabled()) {
+        const { data: lead, error } = await getProdSupabaseAdmin()
+          .from('leads')
+          .insert(toProdLeadRow(leadData))
+          .select()
+          .single();
+
+        if (error) {
+          console.log('🔍 Błąd podczas tworzenia leada PROD:', error);
+          return { success: false, error: 'Błąd podczas tworzenia leada' };
+        }
+
+        return { success: true, data: normalizeProdLeadRow(lead as Record<string, unknown>) };
+      }
+
       const now = new Date().toISOString();
       const { data: lead, error } = await supabase
         .from('Lead')
@@ -39,6 +62,24 @@ export class LeadService {
   // Pobierz lead po ID
   static async getLeadById(id: string) {
     try {
+      if (isProdLeadsEnabled()) {
+        const { data: lead, error } = await getProdSupabaseAdmin()
+          .from('leads')
+          .select('*')
+          .eq('id', id)
+          .single();
+
+        if (error) {
+          console.error('Supabase PROD error fetching lead:', error);
+          return { success: false, error: 'Błąd podczas pobierania leada' };
+        }
+
+        return {
+          success: true,
+          data: normalizeProdLeadRow(lead as Record<string, unknown>),
+        };
+      }
+
       const { data: lead, error } = await supabase
         .from('Lead')
         .select('*')
@@ -466,6 +507,20 @@ export class LeadService {
 
   private static async writeLeadColumns(id: string, columns: Record<string, unknown>) {
     try {
+      if (isProdLeadsEnabled()) {
+        const prodColumns = {
+          ...toProdBitrixStatusColumns(columns),
+          ...toProdCapiStatusColumns(columns),
+        };
+        if (Object.keys(prodColumns).length === 0) return;
+        const { error } = await getProdSupabaseAdmin()
+          .from('leads')
+          .update(prodColumns)
+          .eq('id', id);
+        if (error) console.error('Lead column update failed');
+        return;
+      }
+
       const { error } = await supabase.from('Lead').update(columns).eq('id', id);
       if (error) console.error('Lead column update failed');
     } catch {
@@ -661,19 +716,36 @@ export class LeadService {
       const existingLead = existingLeadResult.data;
       console.log('✅ Znaleziono istniejący lead:', existingLead.id);
 
-      const { data: updatedLead, error: updateError } = await supabase
-        .from('Lead')
-        .update({
-          ...toLeadColumns(leadData),
-          updatedAt: new Date().toISOString(),
-        })
-        .eq('id', existingLead.id)
-        .select()
-        .single();
+      let updatedLead: Record<string, unknown>;
+      if (isProdLeadsEnabled()) {
+        const { data, error: updateError } = await getProdSupabaseAdmin()
+          .from('leads')
+          .update(toProdLeadUpdateRow(leadData))
+          .eq('id', existingLead.id)
+          .select()
+          .single();
 
-      if (updateError) {
-        console.error('Lead update failed');
-        return { success: false as const, error: 'Błąd podczas aktualizacji leada' };
+        if (updateError || !data) {
+          console.error('Lead update failed');
+          return { success: false as const, error: 'Błąd podczas aktualizacji leada' };
+        }
+        updatedLead = normalizeProdLeadRow(data as Record<string, unknown>);
+      } else {
+        const { data, error: updateError } = await supabase
+          .from('Lead')
+          .update({
+            ...toLeadColumns(leadData),
+            updatedAt: new Date().toISOString(),
+          })
+          .eq('id', existingLead.id)
+          .select()
+          .single();
+
+        if (updateError || !data) {
+          console.error('Lead update failed');
+          return { success: false as const, error: 'Błąd podczas aktualizacji leada' };
+        }
+        updatedLead = data as Record<string, unknown>;
       }
 
       const existingDealId = existingLead.bitrixDealId || existingLead.bitrix24DealId;
