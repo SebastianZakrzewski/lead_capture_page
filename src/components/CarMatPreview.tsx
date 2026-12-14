@@ -1,6 +1,5 @@
 'use client';
 
-import { useState, useEffect } from 'react';
 import { Car, Shield } from 'lucide-react';
 import { LeadFormData } from '@/types/lead';
 
@@ -9,33 +8,14 @@ interface CarMatPreviewProps {
 }
 
 export default function CarMatPreview({ formData }: CarMatPreviewProps) {
-  const [previewData, setPreviewData] = useState({
-    carModel: '',
-    year: '',
-    matType: '',
-    completeness: '',
-    borderColor: '',
-    materialColor: ''
-  });
-
-  useEffect(() => {
-    // Update preview based on form data
-    const carModel = formData.company || 'Twój samochód';
-    const year = formData.jobTitle || '';
-    const matType = formData.industry || '';
-    const completeness = formData.completeness || '';
-    const borderColor = formData.borderColor || '';
-    const materialColor = formData.materialColor || '';
-
-    setPreviewData({
-      carModel,
-      year,
-      matType,
-      completeness,
-      borderColor,
-      materialColor
-    });
-  }, [formData]);
+  const previewData = {
+    carModel: formData.company || 'Twój samochód',
+    year: formData.jobTitle || '',
+    matType: formData.industry || '',
+    completeness: formData.completeness || '',
+    borderColor: formData.borderColor || '',
+    materialColor: formData.materialColor || '',
+  };
 
   const getMatTypeName = (type: string) => {
     switch (type) {

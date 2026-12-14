@@ -1,4 +1,5 @@
 import { LeadSubmissionData } from './tracking';
+import { sanitizeTrackingValue } from './metaTracking';
 
 /**
  * Mapuje dane z formularza na pola Bitrix24 w kolumnie "Leady z Reklam"
@@ -220,13 +221,14 @@ export function mapToBitrix24Deal(leadData: LeadSubmissionData) {
     SOURCE_ID: mapUtmSource(leadData.utmSource),
     SOURCE_DESCRIPTION: leadData.utmCampaign,
     TYPE_ID: "SALE",
-    
-    // UTM tracking
-    UTM_SOURCE: leadData.utmSource,
-    UTM_MEDIUM: leadData.utmMedium,
-    UTM_CAMPAIGN: leadData.utmCampaign,
-    UTM_TERM: leadData.utmTerm,
-    UTM_CONTENT: leadData.utmContent,
+
+    // Standardowe pola UTM deala. fbclid, fbc, campaignId, adsetId i adId
+    // nie mają uzgodnionych pól UF_CRM — nie dodajemy nowych pól niestandardowych.
+    UTM_SOURCE: sanitizeTrackingValue(leadData.utmSource),
+    UTM_MEDIUM: sanitizeTrackingValue(leadData.utmMedium),
+    UTM_CAMPAIGN: sanitizeTrackingValue(leadData.utmCampaign),
+    UTM_TERM: sanitizeTrackingValue(leadData.utmTerm),
+    UTM_CONTENT: sanitizeTrackingValue(leadData.utmContent),
     
     // Nowe pola z kolumny "Leady z Reklam"
     ...leadFields

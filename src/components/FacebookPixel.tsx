@@ -3,6 +3,7 @@
 
 import { useEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
+import { createEventId } from '@/utils/metaTracking';
 
 declare global {
   interface Window {
@@ -177,12 +178,7 @@ const calculateLeadValue = (leadData: Record<string, unknown>): number => {
   return Math.round(baseValue);
 };
 
-const createConversionEventId = (): string => {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `complete_${Date.now()}`;
-};
+const createConversionEventId = (): string => createEventId();
 
 // Śledź wysłanie formularza z danymi trackingowymi.
 // Lead i CompleteRegistration dzielą jedno eventID (Meta event_id) na jedną konwersję.

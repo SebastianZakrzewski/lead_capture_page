@@ -3,6 +3,8 @@ import { LeadSubmissionData } from '@/utils/tracking';
 import { v4 as uuidv4 } from 'uuid';
 import { Bitrix24Service, Bitrix24ContactData, Bitrix24DealData } from './Bitrix24Service';
 import { mapToBitrix24Contact, mapToBitrix24Deal } from '@/utils/bitrixFieldMapper';
+import { toLeadColumns } from '../leadRecord';
+import { sendCompleteRegistration } from './metaCapi';
 
 // Funkcje do zarządzania leadami
 export class LeadService {
@@ -10,51 +12,14 @@ export class LeadService {
   static async createLead(leadData: LeadSubmissionData) {
     try {
       console.log('🔍 LeadService.createLead - dane wejściowe:', leadData);
+      const now = new Date().toISOString();
       const { data: lead, error } = await supabase
         .from('Lead')
         .insert({
           id: uuidv4(),
-          firstName: leadData.firstName,
-          phone: leadData.phone,
-          email: leadData.email,
-          company: leadData.company,
-          jobTitle: leadData.jobTitle,
-          industry: leadData.industry,
-          completeness: leadData.completeness,
-          structure: leadData.structure,
-          borderColor: leadData.borderColor,
-          materialColor: leadData.materialColor,
-          includeHooks: leadData.includeHooks,
-          
-          // Dane trackingowe - UTM-y
-          utmSource: leadData.utmSource,
-          utmMedium: leadData.utmMedium,
-          utmCampaign: leadData.utmCampaign,
-          utmTerm: leadData.utmTerm,
-          utmContent: leadData.utmContent,
-          
-          // Identyfikatory reklam
-          gclid: leadData.gclid,
-          fbclid: leadData.fbclid,
-          
-          // Dodatkowe dane trackingowe
-          sessionId: leadData.sessionId,
-          firstVisit: leadData.firstVisit?.toISOString(),
-          currentUrl: leadData.currentUrl,
-          userAgent: leadData.userAgent,
-          referrer: leadData.referrer,
-          
-          // Dane feedbackowe
-          feedbackEaseOfChoice: leadData.feedbackEaseOfChoice,
-          feedbackFormClarity: leadData.feedbackFormClarity,
-          feedbackLoadingSpeed: leadData.feedbackLoadingSpeed,
-          feedbackOverallExperience: leadData.feedbackOverallExperience,
-          feedbackWouldRecommend: leadData.feedbackWouldRecommend,
-          feedbackAdditionalComments: leadData.feedbackAdditionalComments,
-          
-          // Timestamps
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          ...toLeadColumns(leadData),
+          createdAt: now,
+          updatedAt: now,
         })
         .select()
         .single();
@@ -499,202 +464,242 @@ export class LeadService {
     }
   }
 
+  private static async writeLeadColumns(id: string, columns: Record<string, unknown>) {
+    try {
+      const { error } = await supabase.from('Lead').update(columns).eq('id', id);
+      if (error) console.error('Lead column update failed');
+    } catch {
+      console.error('Lead column update failed');
+    }
+  }
+
+  /**
+   * Bitrix failure must not fail the lead save. Outcome is stored on the new bitrix* columns
+   * and on the legacy bitrix24* columns the update path already reads.
+   */
+  private static async syncBitrix(
+    leadId: string,
+    leadData: LeadSubmissionData,
+    existing?: { contactId?: string | number | null; dealId?: string | number | null }
+  ) {
+    const now = new Date().toISOString();
+    const contactData = this.mapToBitrix24Contact(leadData);
+    const dealData = this.mapToBitrix24Deal(leadData);
+
+    try {
+      if (existing?.dealId) {
+        const contactIdNumber = Number(existing.contactId);
+        const dealIdNumber = Number(existing.dealId);
+        const contactUpdate = await Bitrix24Service.updateContact(contactIdNumber, contactData);
+        const dealUpdate = await Bitrix24Service.updateDeal(dealIdNumber, {
+          ...dealData,
+          CONTACT_ID: Number.isFinite(contactIdNumber) ? contactIdNumber : undefined,
+        });
+        if (!contactUpdate.success || !dealUpdate.success) {
+          const message = (contactUpdate.error || dealUpdate.error || 'Bitrix24 update failed').slice(0, 1000);
+          await this.writeLeadColumns(leadId, {
+            bitrixSynced: false,
+            bitrixError: message,
+            bitrixSyncedAt: now,
+            bitrix24Synced: false,
+            updatedAt: now,
+          });
+          return { bitrixSynced: false as const, error: message };
+        }
+        await this.writeLeadColumns(leadId, {
+          bitrixSynced: true,
+          bitrixContactId: existing.contactId != null ? String(existing.contactId) : null,
+          bitrixDealId: String(existing.dealId),
+          bitrixError: null,
+          bitrixSyncedAt: now,
+          bitrix24ContactId: existing.contactId,
+          bitrix24DealId: existing.dealId,
+          bitrix24Synced: true,
+          updatedAt: now,
+        });
+        return {
+          bitrixSynced: true as const,
+          bitrix24ContactId: existing.contactId,
+          bitrix24DealId: existing.dealId,
+        };
+      }
+
+      const bitrixResult = await Bitrix24Service.createDealWithContact(contactData, dealData);
+      if (!bitrixResult.success) {
+        const message = (bitrixResult.error || 'Bitrix24 sync failed').slice(0, 1000);
+        await this.writeLeadColumns(leadId, {
+          bitrixSynced: false,
+          bitrixError: message,
+          bitrixSyncedAt: now,
+          bitrix24Synced: false,
+          updatedAt: now,
+        });
+        return { bitrixSynced: false as const, error: message };
+      }
+
+      await this.writeLeadColumns(leadId, {
+        bitrixSynced: true,
+        bitrixContactId: bitrixResult.contactId != null ? String(bitrixResult.contactId) : null,
+        bitrixDealId: bitrixResult.dealId != null ? String(bitrixResult.dealId) : null,
+        bitrixError: null,
+        bitrixSyncedAt: now,
+        bitrix24ContactId: bitrixResult.contactId,
+        bitrix24DealId: bitrixResult.dealId,
+        bitrix24Synced: true,
+        updatedAt: now,
+      });
+      return {
+        bitrixSynced: true as const,
+        bitrix24ContactId: bitrixResult.contactId,
+        bitrix24DealId: bitrixResult.dealId,
+      };
+    } catch (error) {
+      const message = (error instanceof Error ? error.message : 'Bitrix24 sync failed').slice(0, 1000);
+      console.error('Bitrix sync failed');
+      await this.writeLeadColumns(leadId, {
+        bitrixSynced: false,
+        bitrixError: message,
+        bitrixSyncedAt: now,
+        bitrix24Synced: false,
+        updatedAt: now,
+      });
+      return { bitrixSynced: false as const, error: message };
+    }
+  }
+
+  /** CAPI errors never fail the user response. Missing token is a no-op. */
+  private static async recordCapi(leadId: string, leadData: LeadSubmissionData) {
+    try {
+      const eventSourceUrl =
+        leadData.currentUrl ||
+        leadData.landingUrl ||
+        (leadData.formDomain ? `https://${leadData.formDomain}/` : undefined);
+      const result = await sendCompleteRegistration({
+        eventId: leadData.eventId || uuidv4(),
+        eventSourceUrl,
+        email: leadData.email,
+        phone: leadData.phone,
+        firstName: leadData.firstName,
+        clientIp: leadData.clientIp,
+        userAgent: leadData.userAgent,
+        fbc: leadData.fbc,
+        fbp: leadData.fbp,
+      });
+      if (!result.attempted) return;
+      await this.writeLeadColumns(leadId, {
+        capiSent: result.sent,
+        capiError: result.sent ? null : (result.error || 'CAPI failed').slice(0, 1000),
+        updatedAt: new Date().toISOString(),
+      });
+    } catch {
+      console.error('CAPI recording failed');
+    }
+  }
+
   /**
    * Tworzy lead z integracją Bitrix24
    */
-  static async createLeadWithBitrix24(leadData: LeadSubmissionData) {
+  static async createLeadWithBitrix24(
+    leadData: LeadSubmissionData,
+    options?: { trackConversion?: boolean }
+  ) {
     try {
       console.log('🚀 LeadService: Rozpoczynam tworzenie leada z integracją Bitrix24');
-      
-      // 1. Najpierw zapisz w Supabase (backup)
+
       const leadResult = await this.createLead(leadData);
-      
       if (!leadResult.success) {
         return leadResult;
       }
 
       console.log('✅ Lead zapisany w Supabase:', leadResult.data.id);
-
-      // 2. Wyślij do Bitrix24
-      try {
-        const contactData = this.mapToBitrix24Contact(leadData);
-        const dealData = this.mapToBitrix24Deal(leadData);
-        
-        const bitrixResult = await Bitrix24Service.createDealWithContact(contactData, dealData);
-        
-        if (bitrixResult.success) {
-          // 3. Zaktualizuj lead w Supabase z ID z Bitrix24
-          await supabase
-            .from('Lead')
-            .update({
-              bitrix24ContactId: bitrixResult.contactId,
-              bitrix24DealId: bitrixResult.dealId,
-              bitrix24Synced: true,
-              updatedAt: new Date().toISOString()
-            })
-            .eq('id', leadResult.data.id);
-
-          console.log('✅ Lead zsynchronizowany z Bitrix24');
-
-          return {
-            success: true,
-            data: {
-              ...leadResult.data,
-              bitrix24ContactId: bitrixResult.contactId,
-              bitrix24DealId: bitrixResult.dealId
-            },
-            message: 'Lead utworzony i zsynchronizowany z Bitrix24'
-          };
-        } else {
-          throw new Error(bitrixResult.error || 'Bitrix24 sync failed');
-        }
-      } catch (bitrixError) {
-        console.error('❌ Błąd synchronizacji z Bitrix24:', bitrixError);
-        
-        // Lead został zapisany w Supabase, ale nie w Bitrix24
-        return {
-          success: true,
-          data: leadResult.data,
-          warning: 'Lead zapisany lokalnie, ale nie udało się zsynchronizować z Bitrix24',
-          error: bitrixError instanceof Error ? bitrixError.message : String(bitrixError)
-        };
+      const bitrix = await this.syncBitrix(leadResult.data.id, leadData);
+      if (options?.trackConversion !== false) {
+        await this.recordCapi(leadResult.data.id, leadData);
       }
+
+      return {
+        success: true as const,
+        data: {
+          ...leadResult.data,
+          eventId: leadData.eventId,
+          bitrix24ContactId: bitrix.bitrix24ContactId,
+          bitrix24DealId: bitrix.bitrix24DealId,
+        },
+        message: bitrix.bitrixSynced
+          ? 'Lead utworzony i zsynchronizowany z Bitrix24'
+          : 'Lead zapisany lokalnie, ale nie udało się zsynchronizować z Bitrix24',
+        ...(bitrix.bitrixSynced
+          ? {}
+          : {
+              warning: 'Lead zapisany lokalnie, ale nie udało się zsynchronizować z Bitrix24',
+              error: bitrix.error,
+            }),
+      };
     } catch (error) {
       console.error('❌ Błąd tworzenia leada:', error);
-      return { success: false, error: 'Błąd podczas tworzenia leada' };
+      return { success: false as const, error: 'Błąd podczas tworzenia leada' };
     }
   }
 
   /**
    * Aktualizuje istniejący lead z integracją Bitrix24
    */
-  static async updateLeadWithBitrix24(leadId: string, leadData: LeadSubmissionData) {
+  static async updateLeadWithBitrix24(
+    leadId: string,
+    leadData: LeadSubmissionData,
+    options?: { trackConversion?: boolean }
+  ) {
     try {
       console.log('🔄 LeadService: Rozpoczynam aktualizację leada z integracją Bitrix24, ID:', leadId);
-      
-      // 1. Najpierw pobierz istniejący lead
+
       const existingLeadResult = await this.getLeadById(leadId);
-      
       if (!existingLeadResult.success) {
         console.log('❌ Nie znaleziono leada do aktualizacji, tworzę nowy...');
-        return await this.createLeadWithBitrix24(leadData);
+        return await this.createLeadWithBitrix24(leadData, options);
       }
 
       const existingLead = existingLeadResult.data;
       console.log('✅ Znaleziono istniejący lead:', existingLead.id);
 
-      // 2. Zaktualizuj lead w Supabase używając ID z bazy danych
       const { data: updatedLead, error: updateError } = await supabase
         .from('Lead')
         .update({
-          firstName: leadData.firstName,
-          phone: leadData.phone,
-          email: leadData.email,
-          company: leadData.company,
-          jobTitle: leadData.jobTitle,
-          industry: leadData.industry,
-          completeness: leadData.completeness,
-          structure: leadData.structure,
-          borderColor: leadData.borderColor,
-          materialColor: leadData.materialColor,
-          includeHooks: leadData.includeHooks,
-          
-          // Dane trackingowe - UTM-y
-          utmSource: leadData.utmSource,
-          utmMedium: leadData.utmMedium,
-          utmCampaign: leadData.utmCampaign,
-          utmTerm: leadData.utmTerm,
-          utmContent: leadData.utmContent,
-          
-          // Identyfikatory reklam
-          gclid: leadData.gclid,
-          fbclid: leadData.fbclid,
-          
-          // Dodatkowe dane trackingowe
-          sessionId: leadData.sessionId,
-          firstVisit: leadData.firstVisit?.toISOString(),
-          currentUrl: leadData.currentUrl,
-          userAgent: leadData.userAgent,
-          referrer: leadData.referrer,
-          
-          // Dane feedbackowe
-          feedbackEaseOfChoice: leadData.feedbackEaseOfChoice,
-          feedbackFormClarity: leadData.feedbackFormClarity,
-          feedbackLoadingSpeed: leadData.feedbackLoadingSpeed,
-          feedbackOverallExperience: leadData.feedbackOverallExperience,
-          feedbackWouldRecommend: leadData.feedbackWouldRecommend,
-          feedbackAdditionalComments: leadData.feedbackAdditionalComments,
-          
-          // Timestamps
+          ...toLeadColumns(leadData),
           updatedAt: new Date().toISOString(),
         })
-        .eq('id', existingLead.id)  // Użyj ID z bazy danych, nie z parametru
+        .eq('id', existingLead.id)
         .select()
         .single();
 
       if (updateError) {
-        console.error('❌ Błąd aktualizacji leada w Supabase:', updateError);
-        return { success: false, error: 'Błąd podczas aktualizacji leada' };
+        console.error('Lead update failed');
+        return { success: false as const, error: 'Błąd podczas aktualizacji leada' };
       }
 
-      console.log('✅ Lead zaktualizowany w Supabase:', updatedLead.id);
+      const existingDealId = existingLead.bitrixDealId || existingLead.bitrix24DealId;
+      const existingContactId = existingLead.bitrixContactId || existingLead.bitrix24ContactId;
+      const bitrix = await this.syncBitrix(existingLead.id, leadData, {
+        contactId: existingContactId,
+        dealId: existingDealId,
+      });
 
-      // 3. Zaktualizuj w Bitrix24 jeśli istnieje deal
-      if (existingLead.bitrix24DealId) {
-        try {
-          const contactData = this.mapToBitrix24Contact(leadData);
-          const dealData = this.mapToBitrix24Deal(leadData);
-          
-          // Aktualizuj kontakt
-          const contactUpdateResult = await Bitrix24Service.updateContact(existingLead.bitrix24ContactId, contactData);
-          
-          // Aktualizuj deal
-          const dealUpdateResult = await Bitrix24Service.updateDeal(existingLead.bitrix24DealId, dealData);
-          
-          if (contactUpdateResult.success && dealUpdateResult.success) {
-            console.log('✅ Lead zaktualizowany w Bitrix24');
-          } else {
-            console.warn('⚠️ Częściowy błąd aktualizacji w Bitrix24');
-          }
-        } catch (bitrixError) {
-          console.error('❌ Błąd aktualizacji w Bitrix24:', bitrixError);
-          // Nie przerywamy procesu, lead został zaktualizowany w Supabase
-        }
-      } else {
-        // Jeśli nie ma deala w Bitrix24, utwórz nowy
-        try {
-          const contactData = this.mapToBitrix24Contact(leadData);
-          const dealData = this.mapToBitrix24Deal(leadData);
-          
-          const bitrixResult = await Bitrix24Service.createDealWithContact(contactData, dealData);
-          
-          if (bitrixResult.success) {
-            // Zaktualizuj lead w Supabase z ID z Bitrix24
-            await supabase
-              .from('Lead')
-              .update({
-                bitrix24ContactId: bitrixResult.contactId,
-                bitrix24DealId: bitrixResult.dealId,
-                bitrix24Synced: true,
-                updatedAt: new Date().toISOString()
-              })
-              .eq('id', existingLead.id);
-
-            console.log('✅ Nowy deal utworzony w Bitrix24');
-          }
-        } catch (bitrixError) {
-          console.error('❌ Błąd tworzenia nowego deala w Bitrix24:', bitrixError);
-        }
+      if (options?.trackConversion !== false && existingLead.capiSent !== true) {
+        await this.recordCapi(existingLead.id, leadData);
       }
 
       return {
-        success: true,
-        data: updatedLead,
-        message: 'Lead zaktualizowany i zsynchronizowany z Bitrix24'
+        success: true as const,
+        data: {
+          ...updatedLead,
+          eventId: leadData.eventId || updatedLead.eventId,
+          bitrix24ContactId: bitrix.bitrix24ContactId ?? existingContactId,
+          bitrix24DealId: bitrix.bitrix24DealId ?? existingDealId,
+        },
+        message: 'Lead zaktualizowany i zsynchronizowany z Bitrix24',
       };
     } catch (error) {
       console.error('❌ Błąd aktualizacji leada:', error);
-      return { success: false, error: 'Błąd podczas aktualizacji leada' };
+      return { success: false as const, error: 'Błąd podczas aktualizacji leada' };
     }
   }
 

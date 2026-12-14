@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import LeadCaptureForm from '../LeadCaptureForm';
 import { trackLeadSubmissionWithData } from '../FacebookPixel';
@@ -53,6 +53,19 @@ function conversionCalls(eventName: 'Lead' | 'CompleteRegistration') {
   );
 }
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function mockConfirmedSave() {
+  global.fetch = jest.fn(async (_url: string, init?: RequestInit) => {
+    const payload = JSON.parse(String(init?.body));
+    return {
+      ok: true,
+      json: async () => ({ success: true, eventId: payload.eventId, leadId: 'lead-1' }),
+    };
+  }) as unknown as typeof fetch;
+}
+
 describe('Meta Pixel conversion dedupe', () => {
   const originalFbq = window.fbq;
 
@@ -73,6 +86,7 @@ describe('Meta Pixel conversion dedupe', () => {
         search: '',
       },
     });
+    mockConfirmedSave();
   });
 
   afterEach(() => {
@@ -114,7 +128,14 @@ describe('Meta Pixel conversion dedupe', () => {
     expect(leadCalls[0][3].eventID).not.toBe(leadCalls[1][3].eventID);
   });
 
-  it('fires exactly one conversion pair after a successful form submit', () => {
+  it('fires exactly one conversion pair only after the server confirms the save', async () => {
+    let releaseSave: (value: { ok: boolean; json: () => Promise<unknown> }) => void = () => undefined;
+    global.fetch = jest.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseSave = resolve;
+        })
+    ) as unknown as typeof fetch;
     render(<FormHarness />);
 
     fireEvent.click(screen.getByRole('button', { name: /wybierz typ dywaników/i }));
@@ -152,11 +173,21 @@ describe('Meta Pixel conversion dedupe', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /sprawdź wycenę/i }));
 
-    expect(navigator.sendBeacon).toHaveBeenCalledWith(
-      '/api/leads',
-      expect.stringContaining('"firstName":"Jan"')
-    );
-    expect(screen.getByText(/dziękujemy!/i)).toBeInTheDocument();
+    await waitFor(() => expect(global.fetch).toHaveBeenCalled());
+    expect(navigator.sendBeacon).not.toHaveBeenCalled();
+    expect(conversionCalls('CompleteRegistration')).toHaveLength(0);
+    expect(screen.queryByText(/dziękujemy!/i)).not.toBeInTheDocument();
+
+    const fetchCall = (global.fetch as jest.Mock).mock.calls[0];
+    const payload = JSON.parse(fetchCall[1].body as string);
+    expect(payload.firstName).toBe('Jan');
+    expect(payload.eventId).toMatch(UUID_RE);
+    releaseSave({
+      ok: true,
+      json: async () => ({ success: true, eventId: payload.eventId, leadId: 'lead-1' }),
+    });
+
+    expect(await screen.findByText(/dziękujemy!/i)).toBeInTheDocument();
 
     const leadCalls = conversionCalls('Lead');
     const registrationCalls = conversionCalls('CompleteRegistration');
@@ -164,7 +195,7 @@ describe('Meta Pixel conversion dedupe', () => {
     expect(registrationCalls).toHaveLength(1);
 
     const eventID = leadCalls[0][3].eventID as string;
-    expect(eventID).toMatch(/^complete_\d+$/);
+    expect(eventID).toBe(payload.eventId);
     expect(registrationCalls[0][3]).toEqual({ eventID });
 
     const trackedNames = (window.fbq as unknown as jest.Mock).mock.calls
@@ -177,8 +208,11 @@ describe('Meta Pixel conversion dedupe', () => {
     );
   });
 
-  it('does not send conversion events when the beacon fails', () => {
-    (navigator.sendBeacon as jest.Mock).mockReturnValue(false);
+  it('does not send conversion events when the server rejects the save', async () => {
+    global.fetch = jest.fn(async () => ({
+      ok: false,
+      json: async () => ({ success: false, error: 'db' }),
+    })) as unknown as typeof fetch;
     render(<FormHarness />);
 
     fireEvent.click(screen.getByRole('button', { name: /wybierz typ dywaników/i }));
@@ -209,6 +243,10 @@ describe('Meta Pixel conversion dedupe', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: /sprawdź wycenę/i }));
 
+    await waitFor(() => expect(global.fetch).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /sprawdź wycenę/i })).toBeEnabled()
+    );
     expect(conversionCalls('Lead')).toHaveLength(0);
     expect(conversionCalls('CompleteRegistration')).toHaveLength(0);
     expect(screen.queryByText(/dziękujemy!/i)).not.toBeInTheDocument();

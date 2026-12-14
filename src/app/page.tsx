@@ -6,6 +6,7 @@ import FacebookPixel from '@/components/FacebookPixel';
 import CountdownTimer from '@/components/CountdownTimer';
 import { useEffect, useState } from 'react';
 import { saveUtmParams } from '@/utils/tracking';
+import { DEFAULT_META_PIXEL_ID } from '@/utils/metaTracking';
 import { LeadFormData } from '@/types/lead';
 import { Star, Shield, Truck, Users, Award, CheckCircle } from 'lucide-react';
 
@@ -43,7 +44,7 @@ export default function Home() {
   return (
     <>
       {/* Facebook Pixel */}
-      <FacebookPixel pixelId="760993850243315" />
+      <FacebookPixel pixelId={process.env.NEXT_PUBLIC_META_PIXEL_ID?.trim() || DEFAULT_META_PIXEL_ID} />
       
       <div className="min-h-screen bg-black">
         {/* Background Pattern */}
