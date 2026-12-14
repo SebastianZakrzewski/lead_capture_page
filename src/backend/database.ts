@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { SUPABASE_CONFIG } from '../utils/constants';
+import { checkProdConnection, isProdLeadsEnabled } from './prodDatabase';
 
 // Inicjalizacja klienta Supabase
 export const supabase = createClient(
@@ -15,6 +16,13 @@ export const supabaseAdmin = createClient(
 
 // Funkcja do sprawdzenia połączenia z bazą
 export async function checkConnection() {
+  if (isProdLeadsEnabled()) {
+    const prod = await checkProdConnection();
+    if (prod.success) {
+      return { success: true, message: 'Połączenie z bazą PROD Supabase OK' };
+    }
+    return { success: false, error: prod.error ?? 'Błąd połączenia z bazą PROD Supabase' };
+  }
   try {
     const { error } = await supabase.from('Lead').select('id').limit(1);
     if (error) throw error;
